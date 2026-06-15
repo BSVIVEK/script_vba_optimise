@@ -1,293 +1,173 @@
-'----------------------------------------------------------------------------------
-' MODULE : FilterTXREFNO
-' PURPOSE: 5-step filter on "Export Worksheet" -> output to "Sheet1"
-'          Designed for ~15 lakh (1.5M) rows. All heavy work done in arrays.
-'
-' STEPS:
-'   1. Keep only rows where STATUSCODE (col 5) is 2, 9, or 99
-'   2. Add TXREFNO_COUNT column (col 2) = count of each TXREFNO group
-'   3. Remove groups where count = 1  (singletons)
-'   4. Keep only groups where at least one row has STATUSCODE >= 2
-'   5. Keep only groups where at least one row has STATUSCODE = 9 or 99
-'
-' ASSUMPTIONS:
-'   - Source sheet : "Export Worksheet"
-'   - Output sheet : "Sheet1"
-'   - Row 1        : Header row
-'   - Column 1     : TXREFNO
-'   - Column 5     : STATUSCODE
-'   - Data is pre-sorted by TXREFNO (as stated)
-'----------------------------------------------------------------------------------
-
 Option Explicit
 
-Public Sub FilterTXREFNO()
+'=====================================================================
+'  TXREFNO group filter — optimised for very large sheets (~1.5M rows)
+'  REQUIRES: data SORTED by TXREFNO (column A). This is what makes the
+'            single-pass grouping correct and fast.
+'    Col 1 (A) = TXREFNO    (text, ~25 chars)
+'    Col 5 (E) = STATUSCODE (number)
+'
+'  Pipeline:
+'    1) keep rows whose STATUSCODE is 2, 9 or 99
+'    2) add TXREFNO_COUNT next to TXREFNO = group size (after step 1)
+'    3) drop groups whose count = 1
+'    4) keep groups having any row STATUSCODE >= 2   (see note: no-op)
+'    5) keep groups having any row STATUSCODE = 9 or 99
+'  Effective filter = (count >= 2) AND (group contains a 9 or 99).
+'=====================================================================
 
-    Const SRC_SHEET   As String = "Export Worksheet"
-    Const OUT_SHEET   As String = "Sheet1"
-    Const COL_TXREF   As Long = 1   ' TXREFNO
-    Const COL_STATUS  As Long = 5   ' STATUSCODE
-    Const NEW_COL_HDR As String = "TXREFNO_COUNT"
+Public Sub RunTxRefFilter()
+    '--------------------------- CONFIG ---------------------------
+    Dim sheetNames As Variant
+    sheetNames = Array("Sheet1")              ' add "Export Worksheet" to also process it
+    Const HAS_HEADER       As Boolean = True  ' is row 1 a header row?
+    Const KEEP_ALL_COLUMNS As Boolean = True  ' False -> output only TXREFNO, COUNT, STATUSCODE
+    Const TX_COL           As Long = 1        ' TXREFNO column (must be 1 for KEEP_ALL layout)
+    Const STATUS_COL       As Long = 5        ' STATUSCODE column
+    '--------------------------------------------------------------
 
-    Dim wb          As Workbook
-    Dim wsSrc       As Worksheet
-    Dim wsOut       As Worksheet
-    Dim srcData()   As Variant
-    Dim outData()   As Variant
-    Dim lastRow     As Long
-    Dim i           As Long, j  As Long
-    Dim outRow      As Long
-    Dim sc          As Long             ' current STATUSCODE
-    Dim grpStart    As Long             ' first row index of current group
-    Dim grpEnd      As Long             ' last  row index of current group
-    Dim grpCount    As Long             ' size of group
-    Dim hasGTE2     As Boolean          ' Step 4 flag
-    Dim has9or99    As Boolean          ' Step 5 flag
-    Dim totalCols   As Long
+    Dim t0 As Double: t0 = Timer
+    Dim savedCalc As XlCalculation
+    With Application
+        savedCalc = .Calculation
+        .Calculation = xlCalculationManual
+        .ScreenUpdating = False
+        .EnableEvents = False
+        .DisplayStatusBar = True
+    End With
 
-    Application.ScreenUpdating = False
-    Application.Calculation = xlCalculationManual
-    Application.EnableEvents = False
-
-    On Error GoTo ErrHandler
-
-    Set wb    = ThisWorkbook
-    Set wsSrc = wb.Sheets(SRC_SHEET)
-    Set wsOut = wb.Sheets(OUT_SHEET)
-
-    '--- Clear output sheet (keep headers later) ---
-    wsOut.Cells.Clear
-
-    '--- Read entire source into a 2-D array (1-based) ---
-    lastRow   = wsSrc.Cells(wsSrc.Rows.Count, COL_TXREF).End(xlUp).Row
-    totalCols = wsSrc.Cells(1, wsSrc.Columns.Count).End(xlToLeft).Column
-
-    If lastRow < 2 Then
-        MsgBox "No data found in """ & SRC_SHEET & """.", vbExclamation
-        GoTo Cleanup
-    End If
-
-    srcData = wsSrc.Range(wsSrc.Cells(1, 1), wsSrc.Cells(lastRow, totalCols)).Value
-
-    '===========================================================================
-    ' STEP 1 – Filter: keep only STATUSCODE in {2, 9, 99}
-    '          Build a boolean mask array to avoid allocating a huge intermediate
-    '===========================================================================
-    Dim keep1()  As Boolean
-    ReDim keep1(1 To lastRow)
-    keep1(1) = True   ' header always kept
-
-    For i = 2 To lastRow
-        sc = CLng(srcData(i, COL_STATUS))
-        keep1(i) = (sc = 2 Or sc = 9 Or sc = 99)
+    On Error GoTo Fail
+    Dim i As Long
+    For i = LBound(sheetNames) To UBound(sheetNames)
+        FilterOneSheet CStr(sheetNames(i)), HAS_HEADER, KEEP_ALL_COLUMNS, TX_COL, STATUS_COL
     Next i
+    GoTo Cleanup
 
-    '--- Compact Step-1 survivors into a new working array ---
-    Dim work()  As Variant
-    Dim wRows   As Long
-    wRows = 1   ' header
-    For i = 2 To lastRow
-        If keep1(i) Then wRows = wRows + 1
-    Next i
-
-    ReDim work(1 To wRows, 1 To totalCols)
-
-    ' Copy header
-    For j = 1 To totalCols
-        work(1, j) = srcData(1, j)
-    Next j
-
-    Dim wIdx As Long: wIdx = 2
-    For i = 2 To lastRow
-        If keep1(i) Then
-            For j = 1 To totalCols
-                work(wIdx, j) = srcData(i, j)
-            Next j
-            wIdx = wIdx + 1
-        End If
-    Next i
-
-    Erase srcData
-    Erase keep1
-
-    '===========================================================================
-    ' STEP 2 – Add TXREFNO_COUNT in column 2
-    '          Data is sorted by TXREFNO -> single pass group counting
-    '          Shift existing columns 2..totalCols one position right first.
-    '===========================================================================
-    Dim newCols As Long: newCols = totalCols + 1
-
-    Dim work2() As Variant
-    ReDim work2(1 To wRows, 1 To newCols)
-
-    ' Header row
-    work2(1, 1) = work(1, 1)                ' TXREFNO
-    work2(1, 2) = NEW_COL_HDR              ' TXREFNO_COUNT  <-- new
-    For j = 2 To totalCols
-        work2(1, j + 1) = work(1, j)
-    Next j
-
-    ' Two-pass over data rows:
-    '   Pass A – record group boundaries and counts
-    '   Pass B – fill TXREFNO_COUNT
-
-    ' Pass A
-    Dim groupStarts() As Long
-    Dim groupEnds()   As Long
-    Dim groupCounts() As Long
-    Dim gCount        As Long     ' number of groups found
-
-    ReDim groupStarts(1 To wRows)
-    ReDim groupEnds(1 To wRows)
-    ReDim groupCounts(1 To wRows)
-
-    gCount   = 0
-    grpStart = 2
-
-    For i = 2 To wRows
-        Dim curTX As String
-        curTX = CStr(work(i, 1))
-
-        If i = wRows Then
-            ' last row -> close group
-            If curTX = CStr(work(grpStart, 1)) Then
-                grpEnd = i
-            Else
-                ' group ended at i-1, this row is its own group
-                gCount = gCount + 1
-                groupStarts(gCount) = grpStart
-                groupEnds(gCount)   = i - 1
-                groupCounts(gCount) = (i - 1) - grpStart + 1
-                grpStart = i
-                grpEnd   = i
-            End If
-            gCount = gCount + 1
-            groupStarts(gCount) = grpStart
-            groupEnds(gCount)   = grpEnd
-            groupCounts(gCount) = grpEnd - grpStart + 1
-        ElseIf curTX <> CStr(work(i + 1, 1)) Then
-            ' group boundary detected after row i
-            grpEnd = i
-            gCount = gCount + 1
-            groupStarts(gCount) = grpStart
-            groupEnds(gCount)   = grpEnd
-            groupCounts(gCount) = grpEnd - grpStart + 1
-            grpStart = i + 1
-        End If
-    Next i
-
-    ' Pass B – copy data into work2, inserting count in col 2
-    For i = 2 To wRows
-        work2(i, 1) = work(i, 1)   ' TXREFNO (col 1 unchanged)
-        ' col 2 (TXREFNO_COUNT) will be filled per-group below
-        For j = 2 To totalCols
-            work2(i, j + 1) = work(i, j)
-        Next j
-    Next i
-
-    ' Fill TXREFNO_COUNT for each group
-    Dim g As Long
-    For g = 1 To gCount
-        For i = groupStarts(g) To groupEnds(g)
-            work2(i, 2) = groupCounts(g)
-        Next i
-    Next g
-
-    Erase work
-
-    '===========================================================================
-    ' STEPS 3 / 4 / 5 – Single group-level pass (all three filters together)
-    '   Step 3: skip groups where count = 1
-    '   Step 4: skip groups where NO row has STATUSCODE >= 2
-    '   Step 5: skip groups where NO row has STATUSCODE 9 or 99
-    '
-    '   NOTE: Step 4 is trivially satisfied because Step 1 already eliminated
-    '         rows with STATUSCODE not in {2,9,99}.  Any surviving group must
-    '         have at least one row with status 2, 9, or 99 - all >= 2.
-    '         We still evaluate it explicitly for correctness/clarity.
-    '===========================================================================
-    Dim keep3() As Boolean
-    ReDim keep3(1 To wRows)
-    keep3(1) = True   ' header
-
-    Const STATUS_COL_IN_WORK2 As Long = 6   ' original col 5 is now col 6 (shifted by 1)
-
-    For g = 1 To gCount
-        grpCount = groupCounts(g)
-
-        ' Step 3 – singleton check
-        If grpCount = 1 Then GoTo NextGroup
-
-        ' Steps 4 & 5 – scan rows of this group
-        hasGTE2   = False
-        has9or99  = False
-
-        For i = groupStarts(g) To groupEnds(g)
-            sc = CLng(work2(i, STATUS_COL_IN_WORK2))
-            If sc >= 2 Then hasGTE2  = True
-            If sc = 9 Or sc = 99 Then has9or99 = True
-            If hasGTE2 And has9or99 Then Exit For   ' early exit
-        Next i
-
-        If Not hasGTE2  Then GoTo NextGroup
-        If Not has9or99 Then GoTo NextGroup
-
-        ' Group passes all filters -> mark rows to keep
-        For i = groupStarts(g) To groupEnds(g)
-            keep3(i) = True
-        Next i
-
-NextGroup:
-    Next g
-
-    '--- Compact final survivors into output array ---
-    Dim finalRows As Long: finalRows = 1
-    For i = 2 To wRows
-        If keep3(i) Then finalRows = finalRows + 1
-    Next i
-
-    ReDim outData(1 To finalRows, 1 To newCols)
-
-    ' Header
-    For j = 1 To newCols
-        outData(1, j) = work2(1, j)
-    Next j
-
-    outRow = 2
-    For i = 2 To wRows
-        If keep3(i) Then
-            For j = 1 To newCols
-                outData(outRow, j) = work2(i, j)
-            Next j
-            outRow = outRow + 1
-        End If
-    Next i
-
-    Erase work2
-    Erase keep3
-
-    '--- Write result to Sheet1 in a single block paste ---
-    wsOut.Range(wsOut.Cells(1, 1), wsOut.Cells(finalRows, newCols)).Value = outData
-
-    '--- Auto-fit columns for readability ---
-    wsOut.Columns(1).ColumnWidth = 20
-    wsOut.Columns(2).ColumnWidth = 16
-
-    '--- Bold header row ---
-    wsOut.Rows(1).Font.Bold = True
-
-    MsgBox "Done!" & vbCrLf & vbCrLf & _
-           "Rows written to """ & OUT_SHEET & """ : " & (finalRows - 1) & vbCrLf & _
-           "Groups found after all filters: " & (outRow - 2 > 0), vbInformation, "FilterTXREFNO"
+Fail:
+    MsgBox "Error " & Err.Number & ": " & Err.Description, vbCritical, "TXREFNO filter"
 
 Cleanup:
-    Application.ScreenUpdating = True
-    Application.Calculation = xlCalculationAutomatic
-    Application.EnableEvents = True
-    Exit Sub
+    With Application
+        .Calculation = savedCalc
+        .ScreenUpdating = True
+        .EnableEvents = True
+        .StatusBar = False
+    End With
+    MsgBox "Finished in " & Format(Timer - t0, "0.0") & " seconds.", vbInformation
+End Sub
 
-ErrHandler:
-    MsgBox "Error " & Err.Number & ": " & Err.Description, vbCritical, "FilterTXREFNO"
-    Resume Cleanup
 
+Private Sub FilterOneSheet(wsName As String, hasHeader As Boolean, _
+                           keepAllCols As Boolean, txCol As Long, statusCol As Long)
+
+    Dim ws As Worksheet
+    Dim firstRow As Long, lastRow As Long, lastCol As Long, nRows As Long
+    Dim data As Variant, hdr As Variant, out() As Variant, ho() As Variant
+    Dim passRow() As Boolean, grpId() As Long, gSize() As Long, gKeep() As Boolean
+    Dim r As Long, g As Long, j As Long, c As Long, nOut As Long, outCols As Long
+    Dim prevKey As String, key As String, havePrev As Boolean
+    Dim hasGE2 As Boolean, has9 As Boolean, ok As Boolean
+    Dim sv As Variant, x As Double
+
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(wsName)
+    On Error GoTo 0
+    If ws Is Nothing Then
+        MsgBox "Sheet '" & wsName & "' not found - skipped.", vbExclamation
+        Exit Sub
+    End If
+
+    firstRow = IIf(hasHeader, 2, 1)
+    lastRow = ws.Cells(ws.Rows.Count, txCol).End(xlUp).Row
+    lastCol = ws.Cells(1, ws.Columns.Count).End(xlToLeft).Column
+    If lastCol < statusCol Then lastCol = statusCol
+    If lastRow < firstRow Then Exit Sub
+    nRows = lastRow - firstRow + 1
+
+    Application.StatusBar = "[" & wsName & "] reading " & Format(nRows, "#,##0") & " rows..."
+    If hasHeader Then hdr = ws.Range(ws.Cells(1, 1), ws.Cells(1, lastCol)).Value
+    data = ws.Range(ws.Cells(firstRow, 1), ws.Cells(lastRow, lastCol)).Value   ' one shot
+
+    ' ---- PASS A: status filter + per-group aggregates (single linear pass) ----
+    Application.StatusBar = "[" & wsName & "] analysing groups..."
+    ReDim passRow(1 To nRows)
+    ReDim grpId(1 To nRows)
+    ReDim gSize(1 To nRows)      ' indexed by group id
+    ReDim gKeep(1 To nRows)      ' indexed by group id
+
+    g = 0: havePrev = False
+    For r = 1 To nRows
+        key = CStr(data(r, txCol))
+        If (Not havePrev) Or (key <> prevKey) Then
+            If havePrev Then gKeep(g) = (gSize(g) >= 2) And hasGE2 And has9
+            g = g + 1: gSize(g) = 0: hasGE2 = False: has9 = False
+            prevKey = key: havePrev = True
+        End If
+        grpId(r) = g
+
+        ok = False
+        sv = data(r, statusCol)
+        If IsNumeric(sv) Then
+            x = CDbl(sv)
+            If x = 2 Or x = 9 Or x = 99 Then          ' STEP 1
+                ok = True
+                gSize(g) = gSize(g) + 1                ' STEP 2 (count)
+                If x >= 2 Then hasGE2 = True           ' STEP 4
+                If x = 9 Or x = 99 Then has9 = True    ' STEP 5
+            End If
+        End If
+        passRow(r) = ok
+    Next r
+    If havePrev Then gKeep(g) = (gSize(g) >= 2) And hasGE2 And has9   ' +STEP 3 (count>=2)
+
+    ' ---- PASS B: build survivors ----
+    For r = 1 To nRows
+        If passRow(r) Then If gKeep(grpId(r)) Then nOut = nOut + 1
+    Next r
+
+    outCols = IIf(keepAllCols, lastCol + 1, 3)
+    ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol + 1)).ClearContents
+
+    If hasHeader Then
+        ReDim ho(1 To 1, 1 To outCols)
+        ho(1, 1) = hdr(1, txCol)
+        ho(1, 2) = "TXREFNO_COUNT"
+        If keepAllCols Then
+            For c = 2 To lastCol: ho(1, c + 1) = hdr(1, c): Next c
+        Else
+            ho(1, 3) = hdr(1, statusCol)
+        End If
+        ws.Range(ws.Cells(1, 1), ws.Cells(1, outCols)).Value = ho
+    End If
+
+    If nOut = 0 Then
+        Erase data
+        Application.StatusBar = "[" & wsName & "] 0 rows survived."
+        Exit Sub
+    End If
+
+    ReDim out(1 To nOut, 1 To outCols)
+    j = 0
+    For r = 1 To nRows
+        If passRow(r) Then
+            g = grpId(r)
+            If gKeep(g) Then
+                j = j + 1
+                out(j, 1) = data(r, 1)        ' TXREFNO
+                out(j, 2) = gSize(g)           ' TXREFNO_COUNT
+                If keepAllCols Then
+                    For c = 2 To lastCol: out(j, c + 1) = data(r, c): Next c
+                Else
+                    out(j, 3) = data(r, statusCol)
+                End If
+            End If
+        End If
+    Next r
+    Erase data    ' free the big input array before writing
+
+    ' keep TXREFNO as text (protects 25-char / all-digit references)
+    ws.Range(ws.Cells(firstRow, 1), ws.Cells(firstRow + nOut - 1, 1)).NumberFormat = "@"
+
+    Application.StatusBar = "[" & wsName & "] writing " & Format(nOut, "#,##0") & " rows..."
+    ws.Range(ws.Cells(firstRow, 1), ws.Cells(firstRow + nOut - 1, outCols)).Value = out   ' one shot
 End Sub
